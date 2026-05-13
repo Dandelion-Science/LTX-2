@@ -100,26 +100,46 @@ def _create_feature_extractor(transformer_config: dict) -> torch.nn.Module:
 
 # --- Split SDOps: Gemma LLM keys vs Embeddings Processor keys ---
 
-GEMMA_LLM_KEY_OPS = (
-    SDOps("GEMMA_LLM_KEY_OPS")
-    # 1. Map language model layers (note the double .model prefix)
-    .with_matching(prefix="language_model.model.")
-    .with_replacement("language_model.model.", "model.model.language_model.")
-    # 2. Map the Vision Tower
-    .with_matching(prefix="vision_tower.")
-    .with_replacement("vision_tower.", "model.model.vision_tower.")
-    # 3. Map the Multi-Modal Projector
-    .with_matching(prefix="multi_modal_projector.")
-    .with_replacement("multi_modal_projector.", "model.model.multi_modal_projector.")
-    # 4. Duplicate embed_tokens to lm_head (needed for prompt enhancement via generate())
-    .with_kv_operation(
-        operation=lambda key, value: [
-            KeyValueOperationResult(key, value),
-            KeyValueOperationResult("model.lm_head.weight", value),
-        ],
-        key_prefix="model.model.language_model.embed_tokens.weight",
+# --- Split SDOps: Gemma LLM keys vs Embeddings Processor keys ---
+
+def _make_gemma_llm_key_ops() -> SDOps:
+    import transformers as _tr
+    _tr_major = int(_tr.__version__.split(".")[0])
+
+    ops = (
+        SDOps("GEMMA_LLM_KEY_OPS")
+        .with_matching(prefix="language_model.model.")
+        .with_matching(prefix="vision_tower.")
+        .with_matching(prefix="multi_modal_projector.")
     )
-)
+
+    if _tr_major >= 5:
+        # transformers 5.x flattened the vision tower: the .vision_model. intermediate
+        # attribute no longer exists. Strip it from checkpoint keys so they resolve
+        # correctly against the new model structure. This replacement must run before
+        # the vision_tower.→model.model.vision_tower. expansion below.
+        ops = ops.with_replacement("vision_tower.vision_model.", "vision_tower.")
+
+    return (
+        ops
+        # 1. Map language model layers (note the double .model prefix)
+        .with_replacement("language_model.model.", "model.model.language_model.")
+        # 2. Map the Vision Tower
+        .with_replacement("vision_tower.", "model.model.vision_tower.")
+        # 3. Map the Multi-Modal Projector
+        .with_replacement("multi_modal_projector.", "model.model.multi_modal_projector.")
+        # 4. Duplicate embed_tokens to lm_head (needed for prompt enhancement via generate())
+        .with_kv_operation(
+            operation=lambda key, value: [
+                KeyValueOperationResult(key, value),
+                KeyValueOperationResult("model.lm_head.weight", value),
+            ],
+            key_prefix="model.model.language_model.embed_tokens.weight",
+        )
+    )
+
+
+GEMMA_LLM_KEY_OPS = _make_gemma_llm_key_ops()
 
 EMBEDDINGS_PROCESSOR_KEY_OPS = (
     SDOps("EMBEDDINGS_PROCESSOR_KEY_OPS")
@@ -153,9 +173,38 @@ VIDEO_ONLY_EMBEDDINGS_PROCESSOR_KEY_OPS = (
 
 
 def create_and_populate(module: GemmaTextEncoder) -> GemmaTextEncoder:
+    import transformers as _tr
     model = module.model
-    v_model = model.model.vision_tower.vision_model
+    _vt = model.model.vision_tower
+    v_model = _vt.vision_model if hasattr(_vt, "vision_model") else _vt
     l_model = model.model.language_model
+
+    if int(_tr.__version__.split(".")[0]) >= 5:
+        # transformers 5.x: several buffers are created on meta during __init__ but are
+        # not stored in the checkpoint, so they remain on meta after weight loading.
+        # Register them on CPU here (module_ops run before weight loading); the subsequent
+        # .to(device) call in _return_model will move them to the target device.
+        config = model.config.text_config
+        # embed_scale: added to Gemma3TextScaledWordEmbedding in transformers 5.x
+        embed_scale = torch.tensor(config.hidden_size**0.5, device="cpu")
+        l_model.embed_tokens.register_buffer("embed_scale", embed_scale)
+        # inv_freq: in transformers 5.x a single rotary_emb handles all layer types
+        # with per-layer-type buffers; rotary_emb_local no longer exists.
+        rotary_emb = l_model.rotary_emb
+        for layer_type in rotary_emb.layer_types:
+            rope_params = config.rope_parameters[layer_type]
+            rope_type = rope_params["rope_type"]
+            if rope_type == "default":
+                inv_freq, _ = rotary_emb.compute_default_rope_parameters(config, layer_type=layer_type)
+            else:
+                inv_freq, _ = ROPE_INIT_FUNCTIONS[rope_type](config, layer_type=layer_type)
+            rotary_emb.register_buffer(f"{layer_type}_inv_freq", inv_freq)
+            rotary_emb.register_buffer(f"{layer_type}_original_inv_freq", inv_freq.clone())
+        # position_ids: vision token position indices
+        positions_length = len(v_model.embeddings.position_ids[0])
+        position_ids = torch.arange(positions_length, dtype=torch.long, device="cpu").unsqueeze(0)
+        v_model.embeddings.register_buffer("position_ids", position_ids)
+        return module
 
     config = model.config.text_config
     dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
